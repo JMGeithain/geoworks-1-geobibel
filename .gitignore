@@ -1,0 +1,4 @@
+*.geo
+!g1bibel.geo
+__pycache__/
+*.pyc
