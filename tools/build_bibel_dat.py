@@ -13,15 +13,26 @@ Aufruf:
 Ohne --download werden die Dateien im Arbeitsverzeichnis bzw. unter den
 angegebenen Pfaden erwartet. Mit --download werden sie geholt.
 
-Format BIBEL.DAT (little endian):
-  Kopf 16 Byte: "GBIB", Version(1)=1, Buecher(1)=66, Kapitel gesamt(2),
+Format BIBEL.DAT Version 2 (little endian):
+  Kopf 16 Byte: "GBIB", Version(1)=2, Buecher(1)=66, Kapitel gesamt(2),
                 Index-Offset(4), Daten-Offset(4)
   Buchtabelle ab 16: 66 * (Kapitelzahl(1), erstes Kapitel(2))
+                (nur fuer Werkzeuge; die App hat die Tabelle fest
+                im Codesegment und traut keinem Cache)
   Index ab Index-Offset: 1189 Kapitel * 2 Uebersetzungen *
                 (Offset(4), komprimierte Laenge(2), Rohlaenge(2))
-                Reihenfolge je Kapitel: Luther, Elberfelder.
-  Daten: je Kapitel/Uebersetzung LZ77-Strom. Rohtext: Verse durch
-         0x0A getrennt, GEOS-Zeichensatz (MacRoman-Bytewerte).
+                Offset zeigt auf den Datensatz-Kopf. Reihenfolge je
+                Kapitel: Luther, Elberfelder.
+  Daten: je Kapitel/Uebersetzung ein selbstbeschreibender Datensatz:
+                Kopf 16 Byte: "GR", Version(1)=2, Uebersetzung(1),
+                Buch(1, 0..65), Kapitel(1, 1..), Verszahl(1),
+                reserviert(1)=0, komprimierte Laenge(2), Rohlaenge(2),
+                CRC16-CCITT des Rohtexts(2), reserviert(2)=0;
+                danach der LZ77-Strom. Rohtext: Verse durch 0x0A
+                getrennt, GEOS-Zeichensatz (MacRoman-Bytewerte).
+                Die App verifiziert Kopf, Laengen, Verszahl und CRC
+                vor der Anzeige - falscher Text unter falscher
+                Kopfzeile ist damit ausgeschlossen.
 LZ77: Steuerbyte <128: Literalfolge Laenge Steuerbyte+1.
       Steuerbyte >=128: Match Laenge (Steuerbyte&0x0F)+3,
       Offset (((Steuerbyte>>4)&7)<<8 | naechstes Byte) + 1 (Fenster 2048).
@@ -169,6 +180,44 @@ def lz77_decompress(data, raw_len):
     return bytes(out)
 
 
+def crc16(data, crc=0xFFFF):
+    """CRC16-CCITT (Polynom 0x1021), wie in der App geprueft."""
+    for b in data:
+        crc ^= b << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 \
+                else (crc << 1) & 0xFFFF
+    return crc
+
+
+RECORD_HEADER_LEN = 16
+
+
+def record_header(book, chap, trans, verses, comp_len, raw):
+    """16-Byte-Datensatzkopf (Buch 0..65, Kapitel 1-basiert)."""
+    return (b"GR" + bytes([2, trans, book, chap, min(len(verses), 255), 0])
+            + struct.pack("<HHH", comp_len, len(raw), crc16(raw))
+            + b"\x00\x00")
+
+
+def parse_record(data, offset):
+    """Datensatz an offset pruefen -> (kopf_dict, rohtext_bytes)."""
+    hdr = data[offset:offset + RECORD_HEADER_LEN]
+    if len(hdr) < RECORD_HEADER_LEN or hdr[:2] != b"GR" or hdr[2] != 2:
+        raise ValueError("kein v2-Datensatzkopf")
+    comp_len, raw_len, crc = struct.unpack("<HHH", hdr[8:14])
+    comp = data[offset + RECORD_HEADER_LEN:
+                offset + RECORD_HEADER_LEN + comp_len]
+    if len(comp) != comp_len:
+        raise ValueError("Datensatz abgeschnitten")
+    raw = lz77_decompress(comp, raw_len)
+    if len(raw) != raw_len or crc16(raw) != crc:
+        raise ValueError("CRC/Laenge falsch")
+    return ({"trans": hdr[3], "book": hdr[4], "chap": hdr[5],
+             "verses": hdr[6], "comp_len": comp_len, "raw_len": raw_len},
+            raw)
+
+
 def chapter_bytes(verses):
     text = "\n".join(verses) + "\n"
     return text.encode("mac_roman", "replace")
@@ -190,7 +239,7 @@ def build(luther, elb, out_path):
     stats = {"raw": 0, "comp": 0, "verse_mismatch": 0, "chapters": total_ch}
     for b in range(n_books):
         for c in range(book_chapters[b]):
-            for trans in (luther, elb):
+            for t, trans in enumerate((luther, elb)):
                 verses = []
                 if c < len(trans[b]):
                     verses = trans[b][c]
@@ -199,6 +248,7 @@ def build(luther, elb, out_path):
                 assert lz77_decompress(comp, len(raw)) == raw
                 index += struct.pack("<IHH", data_off + len(data),
                                      len(comp), len(raw))
+                data += record_header(b, c + 1, t, verses, len(comp), raw)
                 data += comp
                 stats["raw"] += len(raw); stats["comp"] += len(comp)
             lv = len(luther[b][c])
@@ -207,7 +257,7 @@ def build(luther, elb, out_path):
                 stats["verse_mismatch"] += 1
 
     out = bytearray()
-    out += b"GBIB" + bytes([1, n_books]) + struct.pack(
+    out += b"GBIB" + bytes([2, n_books]) + struct.pack(
         "<HII", total_ch, index_off, data_off)
     first = 0
     for b in range(n_books):

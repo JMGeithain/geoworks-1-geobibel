@@ -36,7 +36,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from build_bibel_dat import build, lz77_decompress
+from build_bibel_dat import build, lz77_decompress, parse_record
 
 
 def load_zefania(path):
@@ -88,6 +88,7 @@ def load_base(path):
     data = Path(path).read_bytes()
     if data[:4] != b"GBIB":
         raise SystemExit(f"{path}: keine GeoBibel-BIBEL.DAT (GBIB fehlt)")
+    version = data[4]
     n_books = data[5]
     total_ch, index_off, _ = struct.unpack("<HII", data[6:16])
     book_chapters, book_first = [], []
@@ -104,7 +105,15 @@ def load_base(path):
                 off = index_off + (idx * 2 + trans) * 8
                 doff, clen, rlen = struct.unpack(
                     "<IHH", data[off:off + 8])
-                raw = lz77_decompress(data[doff:doff + clen], rlen)
+                if version >= 2:
+                    hdr, raw = parse_record(data, doff)
+                    if (hdr["book"], hdr["chap"], hdr["trans"]) != \
+                            (b, c + 1, trans):
+                        raise SystemExit(
+                            f"{path}: Datensatz-ID falsch bei Buch {b} "
+                            f"Kapitel {c + 1}")
+                else:
+                    raw = lz77_decompress(data[doff:doff + clen], rlen)
                 chapters.append(
                     raw.decode("mac_roman").rstrip("\n").split("\n"))
             sides[trans].append(chapters)
@@ -156,7 +165,8 @@ def main():
 
     stats = build(left, right, args.out)
     print(f"{args.out}: {stats['file']} Byte, {stats['chapters']} Kapitel. "
-          "Datei neben g1bibel.geo in den WORLD-Ordner legen.")
+          "BIBEL.DAT nach GEOWORKS\\DOCUMENT\\BIBEL legen "
+          "(g1bibel.geo gehoert in WORLD).")
 
 
 if __name__ == "__main__":

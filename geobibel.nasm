@@ -16,17 +16,33 @@
 ;
 ; Zielprofil des SDK: Ensemble 1.2, Kernel 622.3, UI 693.0, CPU 8086.
 ; Dokumentierte Kernel-Ordinale (SDK-API-Referenz):
-;   0 MemAlloc, 2 MemFree, 52 FileOpen, 54 FileClose, 58 FileRead,
-;   60 FilePos, 211/212 GrCreateState/GrDestroyState, 330 GrDrawText,
+;   0 MemAlloc, 2 MemFree, 5/6 MemLock/MemUnlock,
+;   211/212 GrCreateState/GrDestroyState,
+;   330 GrDrawText,
 ;   336 GrFillRect, 355 GrSetAreaColor, 359 GrSetTextColor,
 ;   366 GrSetFont, 440 GrGetWinBounds, 446/447 GrBegin/EndUpdate,
 ;   489 ObjCallSuperNoLock.
 ; Annahmen (siehe README):
-;   - BIBEL.DAT ueber DOS INT 21h (AH=3Dh/3Fh/42h/3Eh), Pfade der Reihe
-;     nach, danach FileOpen (Ordinal 52, AL=40h) als Rueckfall.
-;     DOS-Speicher (AH=48h) geht unter GeoWorks nicht (Fehler 8,
-;     GEOS besitzt den Speicher) - Puffer daher per MemAlloc
-;     (AX=Bytezahl, CL=0, CH=80h gesperrt, AX=Segment, BX=Handle).
+;   - BIBEL.DAT Version 2 ueber DOS INT 21h (Oeffnen/Lesen/
+;     Schliessen). GEOS FileOpen erzeugte auf Johannes' System
+;     einen Systemdialog, GEOS FileRead/FilePos stuerzten bei
+;     grosser Dateiposition mit Division durch 0 im Kernel ab;
+;     positioniert wird nur durch Vorwaerts-Lesen, Rueckwaerts
+;     per Neuoeffnen (kein Seek).
+;     Kein gecachter Index, keine gecachte Buchtabelle: Jeder
+;     Datensatz wird ueber seinen Indexeintrag frisch positioniert
+;     und per Kopf (Buch/Kapitel/Uebersetzung/Verszahl/Laengen)
+;     plus CRC16 des Rohtexts verifiziert, bevor er angezeigt
+;     wird. Bei Abweichung ein Neuversuch mit frisch geoeffneter
+;     Datei, danach klare Meldung statt falschem Text.
+;     BIBEL.DAT liegt in GEOWORKS\DOCUMENT\BIBEL (App in WORLD),
+;     WORLD ist nur Rueckfall. Absolute Pfade zuerst.
+;   - Puffer per MemAlloc, fest+gesperrt angefordert und fuer die
+;     Lebensdauer der App gesperrt gehalten (Segmente werden nie
+;     ueber ein MemUnlock hinaus weiterverwendet - das war die
+;     Wurzel der Fehler auf Johannes' System: bewegliche Puffer
+;     mit Buchtabelle/Index/Dateiposition wurden nach dem
+;     Entsperren ueber alte Segmentwerte gelesen).
 ;   - Tastatur-/Mausnachrichten 007Bh/00C3h wie in den anderen Apps
 ;     (CX=Zeichen bzw. CX/DX=Position, Pfeile VC 90h..93h).
 ;   - Uhrzeit fuer die Tasten-Entprellung ueber DOS INT 21h AH=2Ch.
@@ -58,7 +74,7 @@
 %define BUF_E      0x5000       ; Elberfelder-Rohtext (16 KB)
 %define BUF_COMP   0x9000       ; komprimiertes Kapitel (8 KB)
 %define BUF_HITS   0x5c00       ; im 2. Segment: 400 Treffer a 36 Byte
-%define BUF_INDEX  0x1000       ; im 2. Segment: Kapitelindex (19 KB)
+%define BUF_STAGE  0x1000       ; im 2. Segment: frei (frueher Index-Cache)
 %define ALLOC2_SIZE 0x9600
 %define HIT_SIZE   36
 %define HIT_MAX    400
@@ -67,8 +83,7 @@
 %define SCR_TERMS  0xd9a0       ; Suchbegriffe, NUL-getrennt (128)
 %define SCR_NORM1  0xda20       ; normalisierter Buchname Eingabe (48)
 %define SCR_NORM2  0xda50       ; normalisierter Buchname Tabelle (48)
-%define SCR_BOOKTAB 0xda80      ; Buchtabelle aus BIBEL.DAT (198)
-%define SCR_HDR    0xdb50       ; Dateikopf (16)
+%define SCR_HDR    0xdb50       ; Datei-/Datensatzkopf (16)
 %define SCR_IDX    0xdb60       ; Indexeintrag (16)
 %define SCR_LINE   0xdb80       ; Zeilenpuffer (128)
 %define ALLOC_SIZE 0xe000
@@ -88,7 +103,7 @@
 %define ST_COLS     0x96        ; db Spaltenwunsch 1/2
 %define ST_INMODE   0x97        ; db 0=Stelle, 1=Wort
 %define ST_INLEN    0x98        ; db Eingabelaenge
-%define ST_DATOK    0x99        ; db 0=ok, 1=BIBEL.DAT fehlt, 2=kein Speicher
+%define ST_DATOK    0x99        ; db 0=ok, 1=fehlt, 2=Speicher, 3=beschaedigt
 %define ST_FSIZE    0x9a        ; db Berkeley-Punktgroesse Text
 %define ST_TCOL     0x9b        ; db Textfarbe
 %define ST_TX       0x9c        ; dw Textcursor x
@@ -123,11 +138,12 @@
 %define ST_RAWE     0xd0        ; dw Rohlaenge Elberfelder-Kapitel
 %define ST_TOTALCH  0xd2        ; dw Kapitel gesamt (1189)
 %define ST_PATHIDX  0xd4        ; db erfolgreicher Pfad (0FFh=keiner)
+%define ST_LD_CHAP 0xd5         ; db Zielkapitel des Ladevorgangs
 %define ST_TWOCOL   0xd6        ; db 1=zweispaltig aktiv
 %define ST_LASTPAGE 0xd7        ; db 1=letzte Seite erreicht
 %define ST_BUFSEG2  0xd8        ; dw 2. MemAlloc-Segment (Index+Treffer)
 %define ST_MEMHANDLE2 0xda      ; dw 2. MemAlloc-Handle
-%define ST_FILEMODE 0xdc        ; db 0=DOS INT21, 1=GEOS FileOpen
+%define ST_LD_BOOK 0xdc         ; db Zielbuch des Ladevorgangs
 %define ST_STATUSCOL 0xdd       ; db Statusfarbe
 %define ST_BTNW     0xde        ; dw Schaltflaechenbreite
 %define ST_WV_PTR   0xe0        ; dw wrap_verse: Versanfang
@@ -137,7 +153,9 @@
 %define ST_WV_CAP   0xe8        ; dw wrap_verse: Kapazitaet (Prozent)
 %define ST_WV_MAX   0xea        ; db wrap_verse: max. Zeilen
 %define ST_WV_DRAW  0xeb        ; db wrap_verse: 1=zeichnen
-%define ST_TMP32    0xec        ; dd Arbeitsbereich
+%define ST_TMP32    0xec        ; dd Arbeitsbereich (Entprellung)
+%define ST_POS_LO   0xec        ; dw Dateiposition low (Alias, nie
+%define ST_POS_HI   0xee        ; dw Dateiposition high, gleichzeitig)
 %define ST_GLOBCHAP 0xf0        ; dw globales Kapitel 0..1188
 %define ST_LOADTRANS 0xf2       ; db 0=Luther, 1=Elberfelder
 %define ST_BODYFS   0xf3        ; db Berkeley-Punktgroesse Fliesstext
@@ -205,6 +223,7 @@ view_closed:
 view_exposed:
  push es
  pop ds
+ call refresh_segments
  mov [ST_WIN],cx                 ; CX = Fensterhandle
  mov di,cx
  KCALL 211                       ; GrCreateState -> DI
@@ -224,6 +243,7 @@ redraw_full:
  push dx
  push si
  push di
+ call refresh_segments
  cmp word [ST_WIN],0
  je .done
  mov di,[ST_WIN]
@@ -238,6 +258,14 @@ redraw_full:
  pop dx
  pop cx
  pop bx
+ ret
+
+; Die MemAlloc-Bloecke werden in init_state gesperrt
+; angefordert und nie entsperrt (kein MemUnlock).
+; Ihre Segmente bleiben damit fuer die Lebensdauer der App
+; gueltig; ein Auffrischen (Lock/Unlock-Paar mit Weiterverwenden
+; des Segments) findet nicht mehr statt.
+refresh_segments:
  ret
 
 ; Anfangszustand + Puffer + BIBEL.DAT-Kopf/Index laden
@@ -256,7 +284,6 @@ init_state:
  mov word [ST_W],640
  mov word [ST_H],460
  mov byte [ST_SELBOOK],42
- mov byte [ST_FILEMODE],0
  mov word [ST_HANDLE],0
  mov byte [ST_PATHIDX],0xff
  mov byte [ST_LASTKEY],0
@@ -266,99 +293,95 @@ init_state:
  mov [ST_HITCOUNT],ax
  mov [ST_HITTOP],ax
  mov [ST_HITSEL],ax
- ; Puffer per MemAlloc (DOS AH=48h geht unter GeoWorks nicht)
+ mov [ST_RAWL],ax
+ mov [ST_RAWE],ax
+ mov byte [ST_VERSECOUNT],0
+ ; Puffer per MemAlloc: CL=80h (HF_FIXED), CH=C0h (HAF_LOCK +
+ ; HAF_ZERO_INIT) - fest und gesperrt, Segment bleibt gueltig.
+ ; Es wird NIE MemUnlock aufgerufen (frueher Lock/Unlock-Paar
+ ; mit Weiterverwenden des Segments = Fehlerursache).
  mov ax,ALLOC_SIZE
- mov cx,0x8000                   ; gesperrt (Annahme)
+ mov cx,0xc080
  KCALL 0                         ; MemAlloc -> AX=Segment, BX=Handle
  jc .mem_err
  mov [ST_BUFSEG],ax
  mov [ST_MEMHANDLE],bx
  mov ax,ALLOC2_SIZE
- mov cx,0x8000
+ mov cx,0xc080
  KCALL 0
  jc .mem_err
  mov [ST_BUFSEG2],ax
  mov [ST_MEMHANDLE2],bx
- push es
- mov es,[ST_BUFSEG]
- mov word [es:SCR_IDX],0         ; Dateiposition low
- mov word [es:SCR_IDX+2],0       ; Dateiposition high
- pop es
  call status_clear
  call input_clear
- ; BIBEL.DAT oeffnen, Kopf+Buchtabelle+Index sequentiell lesen.
- ; Rueckwaerts-Seek ist unter GeoWorks unzuverlaessig ("bad handle"),
- ; daher Index komplett in den Speicher (2. Segment) und Kapitel
- ; spaeter je Zugriff neu oeffnen + vorwaerts positionieren.
+ ; BIBEL.DAT oeffnen und nur den Kopf pruefen. Kein Index-/
+ ; Buchtabelle-Cache: Buchmetadaten stehen fest im Codesegment,
+ ; Datensaetze werden einzeln positioniert und verifiziert.
  call open_bibel
  jc .done                        ; DATOK=1: Fehlermeldung im Fenster
+ mov word [ST_FS_LO],0
+ mov word [ST_FS_HI],0
+ call file_pos_abs
+ jc .corrupt
  mov ax,[ST_BUFSEG]
  mov [ST_FR_SEG],ax
  mov word [ST_FR_OFF],SCR_HDR
  mov word [ST_FR_LEN],16
  call file_read
- jc .close_err
- cmp ax,16
- jne .close_err
+ jc .corrupt
  push es
  mov es,[ST_BUFSEG]
  cmp word [es:SCR_HDR],0x4247    ; "GB"
  jne .bad_magic
  cmp word [es:SCR_HDR+2],0x4249  ; "IB"
  jne .bad_magic
- mov ax,[es:SCR_HDR+6]           ; Kapitel gesamt
- mov [ST_TOTALCH],ax
+ cmp byte [es:SCR_HDR+4],2       ; Version 2 (Datensatzkoepfe+CRC)
+ jne .bad_magic
+ cmp byte [es:SCR_HDR+5],66      ; Buecher
+ jne .bad_magic
+ cmp word [es:SCR_HDR+6],1189    ; Kapitel gesamt
+ jne .bad_magic
+ cmp word [es:SCR_HDR+8],214     ; Index-Offset (16+66*3)
+ jne .bad_magic
+ cmp word [es:SCR_HDR+10],0
+ jne .bad_magic
+ cmp word [es:SCR_HDR+12],19238  ; Daten-Offset (214+1189*16)
+ jne .bad_magic
+ cmp word [es:SCR_HDR+14],0
+ jne .bad_magic
  pop es
- cmp word [ST_TOTALCH],1200
- ja .close_err
- cmp word [ST_TOTALCH],0
- je .close_err
- mov ax,[ST_BUFSEG]
- mov [ST_FR_SEG],ax
- mov word [ST_FR_OFF],SCR_BOOKTAB
- mov word [ST_FR_LEN],198        ; 66 Buecher a 3 Byte
- call file_read
- jc .close_err
- cmp ax,198
- jne .close_err
- mov ax,[ST_BUFSEG2]
- mov [ST_FR_SEG],ax
- mov word [ST_FR_OFF],BUF_INDEX
- mov ax,[ST_TOTALCH]
- mov cl,4
- shl ax,cl                       ; Kapitel * 16 Byte Index
- mov [ST_FR_LEN],ax
- call file_read
- jc .close_err
- cmp ax,[ST_FR_LEN]
- jne .close_err
- call close_bibel
+ mov word [ST_TOTALCH],1189
  mov byte [ST_DATOK],0
- call load_current_chapter       ; Johannes 1
+ mov byte [ST_LD_BOOK],42        ; Johannes 1
+ mov byte [ST_LD_CHAP],1
+ call load_current_chapter       ; verifiziert + transaktional
  ret
 .bad_magic:
  pop es
-.close_err:
- call close_bibel
+.corrupt:
+ mov byte [ST_DATOK],3
+ call close_bibel_real
 .done:
  ret
 .mem_err:
  mov byte [ST_DATOK],2
  ret
 
-; BIBEL.DAT oeffnen: Pfade der Reihe nach per DOS INT 21h, danach
-; per GEOS FileOpen (Ordinal 52, AL=40h) als Rueckfall.
-; Erfolg: CF=0, ST_HANDLE/ST_FILEMODE/ST_PATHIDX gesetzt.
+; BIBEL.DAT oeffnen ueber DOS INT 21h AH=3Dh, absolute Pfade
+; zuerst (DOCUMENT\BIBEL vor WORLD), bekannter Pfad wird direkt
+; wiederverwendet. GEOS FileOpen/FileRead/FilePos sind hier nicht
+; brauchbar: FileOpen erzeugte auf Johannes' System einen
+; Systemdialog, FileRead/FilePos stuerzten bei grosser
+; Dateiposition (Johannes 1, 3,97 MB) mit fataler Division
+; durch 0 im Kernel ab. DOS-Lesen ist dagegen bewiesen.
+; Erfolg: CF=0, ST_HANDLE/ST_PATHIDX gesetzt, Position 0.
 open_bibel:
- cmp word [ST_HANDLE],0          ; Datei bleibt offen (Open/Close
- jne .already_open               ; leckt unter GeoWorks Handles)
+ cmp word [ST_HANDLE],0
+ jne .already_open
  push bx
  push cx
  push dx
  push si
- ; Bekannten Pfad direkt versuchen: Jeder fehlgeschlagene Open
- ; scheint unter GeoWorks Handles zu verbrauchen (nach mehreren
- ; Kapitelwechseln schlug das Laden sonst fehl).
  cmp byte [ST_PATHIDX],0xff
  je .full_search
  xor bh,bh
@@ -366,81 +389,31 @@ open_bibel:
  add bx,bx
  mov si,bx
  mov dx,[cs:path_table+si]
- cmp byte [ST_FILEMODE],0        ; vor DS-Wechsel pruefen!
- jne .known_geos
- push ds
- push cs
- pop ds
- mov ax,0x3d00
- int 0x21
- pop ds
- jmp .known_done
-.known_geos:
- push ds
- push cs
- pop ds
- mov al,0x40
- KCALL 52
- pop ds
-.known_done:
+ call .try_open
  jnc .opened
  mov byte [ST_PATHIDX],0xff
 .full_search:
-.try_dos:
  xor si,si
-.dos_loop:
- mov dx,[cs:path_table+si]
- test dx,dx
- jz .try_geos
- push si
- push ds
- push cs
- pop ds
- mov ax,0x3d00                   ; DOS oeffnen, nur lesen
- int 0x21
- pop ds
- pop si
- jnc .opened_dos_idx
- add si,2
- jmp .dos_loop
-.opened_dos_idx:
- push ax
- mov ax,si
- shr ax,1
- mov [ST_PATHIDX],al
- pop ax
- jmp .opened_dos
-.try_geos:
- xor si,si
-.geos_loop:
+.loop:
  mov dx,[cs:path_table+si]
  test dx,dx
  jz .fail
  push si
- push ds
- push cs
- pop ds
- mov al,0x40
- KCALL 52                        ; FileOpen
- pop ds
+ call .try_open
  pop si
- jnc .opened_geos_idx
+ jnc .opened_idx
  add si,2
- jmp .geos_loop
-.opened_geos_idx:
+ jmp .loop
+.opened_idx:
  push ax
  mov ax,si
  shr ax,1
  mov [ST_PATHIDX],al
  pop ax
- jmp .opened_geos
-.opened_geos:
- mov byte [ST_FILEMODE],1
- jmp .opened
-.opened_dos:
- mov byte [ST_FILEMODE],0
 .opened:
  mov [ST_HANDLE],ax
+ mov word [ST_POS_LO],0
+ mov word [ST_POS_HI],0
  clc
  jmp .out
 .fail:
@@ -454,115 +427,124 @@ open_bibel:
 .already_open:
  clc
  ret
-
-close_bibel:
- ret                             ; Handle bleibt offen, s. open_bibel
-
-close_bibel_real:
- push bx
- mov bx,[ST_HANDLE]
- cmp byte [ST_FILEMODE],0
- jne .geos
- mov ah,0x3e                     ; DOS schliessen
+; DX = Pfad im Codesegment -> AX=Handle, CF=Fehler
+.try_open:
+ push ds
+ push cs
+ pop ds
+ mov ax,0x3d00                   ; DOS oeffnen, nur lesen
  int 0x21
- jmp .done
-.geos:
- KCALL 54                        ; FileClose
-.done:
- pop bx
+ pop ds
  ret
 
-; Absolut seeken auf ST_FS_HI:ST_FS_LO (nur vorwaerts ab Dateianfang)
-file_seek:
+close_bibel:
+ ret                             ; Handle bleibt offen
+
+; Datei wirklich schliessen (DOS AH=3Eh).
+close_bibel_real:
+ push ax
+ push bx
+ mov bx,[ST_HANDLE]
+ test bx,bx
+ jz .done
+ mov ah,0x3e
+ int 0x21
+ mov word [ST_HANDLE],0
+.done:
+ pop bx
+ pop ax
+ ret
+
+; Absolut positionieren auf ST_FS_HI:ST_FS_LO, OHNE FilePos:
+; GEOS FilePos stuerzte bei grossem Offset (Johannes 1, 3,97 MB)
+; mit fataler Division durch 0 im Kernel ab, DOS-Seek landete
+; auf Johannes' System an falscher Position. Daher nur durch
+; Vorwaerts-Lesen ueberspringen; Rueckwaertsziel oeffnet die
+; Datei ueber den gemerkten Pfad neu (Position 0). Die aktuelle
+; Position steht im DGROUP (ST_POS_LO/HI), nicht in einem
+; beweglichen Puffer, und wird von file_read fortgeschrieben.
+; CF=1 bei Oeffnen-/Lesefehler (z. B. Datei zu kurz).
+file_pos_abs:
  push bx
  push cx
  push dx
- mov bx,[ST_HANDLE]
- mov cx,[ST_FS_HI]
- mov dx,[ST_FS_LO]
- cmp byte [ST_FILEMODE],0
- jne .geos
- mov ax,0x4200                   ; DOS Seek absolut
- int 0x21
- jmp .done
-.geos:
- xor al,al
- KCALL 60                        ; FilePos
-.done:
- push es
- push ax
- mov es,[ST_BUFSEG]
+ mov ax,[ST_POS_HI]
+ cmp ax,[ST_FS_HI]
+ ja .backward
+ jb .forward
+ mov ax,[ST_POS_LO]
+ cmp ax,[ST_FS_LO]
+ ja .backward
+.forward:
+ ; Differenz Ziel-Position durch Lesen ueberspringen
  mov ax,[ST_FS_LO]
- mov [es:SCR_IDX],ax
+ sub ax,[ST_POS_LO]
+ mov bx,ax                       ; BX = Differenz low
  mov ax,[ST_FS_HI]
- mov [es:SCR_IDX+2],ax
+ sbb ax,[ST_POS_HI]
+ mov cx,ax                       ; CX = Differenz high
+.skip_loop:
+ mov ax,cx
+ or ax,bx
+ jz .done
+ mov ax,8192
+ test cx,cx
+ jnz .chunk
+ cmp bx,8192
+ jae .chunk
+ mov ax,bx
+.chunk:
+ push bx
+ push cx
+ push ax
+ mov [ST_FR_LEN],ax
+ mov ax,[ST_BUFSEG]
+ mov [ST_FR_SEG],ax
+ mov word [ST_FR_OFF],BUF_COMP
+ call file_read                  ; schreibt Position fort
  pop ax
- pop es
+ pop cx
+ pop bx
+ jc .err
+ sub bx,ax
+ sbb cx,0
+ jmp .skip_loop
+.backward:
+ push word [ST_FS_HI]
+ push word [ST_FS_LO]
+ call close_bibel_real
+ call open_bibel                 ; Position 0, gemerkter Pfad
+ pop word [ST_FS_LO]
+ pop word [ST_FS_HI]
+ jc .err
+ jmp .forward
+.done:
+ clc
+ jmp .out
+.err:
+ stc
+.out:
  pop dx
  pop cx
  pop bx
  ret
 
-; Auf Daten-Offset ST_FS_HI:ST_FS_LO positionieren. Datei ist frisch
-; geoeffnet (Position 0). DOS-Seek ueber 4 MB liefert unter GeoWorks
-; falsche Positionen (Roemer/2. Johannes leer, DOSBox-Test), daher
-; ab 4 MB durch Vorwaerts-Lesen ueberspringen.
-seek_data_offset:
+; AX Byte vorwaerts ueberspringen durch Lesen (kein FilePos,
+; s. file_pos_abs). Der naechste Datensatzkopf wird danach
+; verifiziert, eine falsche Position faellt also auf.
+file_skip:
  push bx
  push cx
- push dx
- push es
- mov es,[ST_BUFSEG]
- mov ax,[es:SCR_IDX+2]
- cmp ax,[ST_FS_HI]
- ja .backward
- jb .forward
- mov ax,[es:SCR_IDX]
- cmp ax,[ST_FS_LO]
- ja .backward
-.forward:
- pop es
- cmp word [ST_FS_HI],64
- jae .skip_diff                  ; ueber 4 MB: Rest lesen
- call file_seek                  ; Vorwaerts-Seek geht
- jmp .done
-.backward:
- pop es
- ; Rueckwaerts-Seek ist unzuverlaessig: Datei neu oeffnen (Position 0)
- push word [ST_FS_HI]
- push word [ST_FS_LO]
- call close_bibel_real
- mov word [ST_HANDLE],0
- push es
- mov es,[ST_BUFSEG]
- mov word [es:SCR_IDX],0
- mov word [es:SCR_IDX+2],0
- pop es
- call open_bibel
- pop word [ST_FS_LO]
- pop word [ST_FS_HI]
-.skip_diff:
- ; Differenz Ziel-Position durch Lesen ueberspringen
- push es
- mov es,[ST_BUFSEG]
- mov ax,[ST_FS_LO]
- sub ax,[es:SCR_IDX]
- mov [ST_FS_LO],ax
- mov ax,[ST_FS_HI]
- sbb ax,[es:SCR_IDX+2]
- mov [ST_FS_HI],ax
- pop es
+ mov bx,ax
 .loop:
- mov ax,[ST_FS_HI]
- or ax,[ST_FS_LO]
+ test bx,bx
  jz .done
  mov ax,8192
- cmp word [ST_FS_HI],0
- jne .chunk
- cmp word [ST_FS_LO],8192
+ cmp bx,8192
  jae .chunk
- mov ax,[ST_FS_LO]
+ mov ax,bx
 .chunk:
+ push bx
  push ax
  mov [ST_FR_LEN],ax
  mov ax,[ST_BUFSEG]
@@ -570,80 +552,71 @@ seek_data_offset:
  mov word [ST_FR_OFF],BUF_COMP
  call file_read
  pop ax
- sub [ST_FS_LO],ax
- sbb word [ST_FS_HI],0
+ pop bx
+ jc .err
+ sub bx,ax
  jmp .loop
 .done:
- pop dx
+ clc
+ jmp .out
+.err:
+ stc
+.out:
  pop cx
  pop bx
  ret
 
-; ST_FR_LEN Byte nach ST_FR_SEG:ST_FR_OFF lesen.
-; AX=gelesen, CF=Fehler. Zaehler/Modus auf dem Stack, weil INT 21h
-; Register zerstoeren kann und [ST_FILEMODE] mit DS=Puffersegment
-; ein falscher Zugriff waere.
+; Genau ST_FR_LEN Byte nach ST_FR_SEG:ST_FR_OFF lesen (DOS
+; AH=3Fh, AX=tatsaechlich gelesen). Gelesen wird, bis die
+; Sollzahl erreicht ist oder nichts mehr kommt. Position
+; ST_POS_LO/HI wird fortgeschrieben. CF=1 bei Fehler/kurzer Datei.
 file_read:
  push bp
  mov bp,sp
- sub sp,4
- ; [bp-2]=gelesen gesamt, [bp-4]=Dateimodus
+ sub sp,2                        ; [bp-2]=gelesen gesamt
  push bx
  push cx
  push dx
  push si
  push di
  mov word [bp-2],0
- xor ah,ah
- mov al,[ST_FILEMODE]
- mov [bp-4],ax
 .loop:
  mov cx,[ST_FR_LEN]
  sub cx,[bp-2]
  jz .done_ok
  mov bx,[ST_HANDLE]
+ test bx,bx
+ jz .done_err
  mov dx,[ST_FR_OFF]
  add dx,[bp-2]
  push ds
  mov ds,[ST_FR_SEG]
- cmp word [bp-4],0
- jne .geos
  mov ah,0x3f                     ; DOS lesen DS:DX, CX=Bytezahl
  int 0x21
- jmp .after
-.geos:
- xor al,al
- KCALL 58                        ; FileRead, CX=tatsaechlich
- mov ax,cx
-.after:
  pop ds
  jc .done_err
  test ax,ax
- jz .done_ok                     ; EOF: AX=gesamt zurueck
+ jz .done_err                    ; EOF ohne Fortschritt
+ cmp ax,cx
+ ja .done_err                    ; unbrauchbare Rueckgabe
  add [bp-2],ax
  jmp .loop
 .done_ok:
- mov ax,[bp-2]
+ mov ax,[ST_FR_LEN]
+ add [ST_POS_LO],ax
+ adc word [ST_POS_HI],0
  mov byte [ST_T1],1
- jmp .pos
+ jmp .out
 .done_err:
- mov ax,[bp-2]
+ xor ax,ax
  mov byte [ST_T1],0
-.pos:
- push es
- push ax
- mov es,[ST_BUFSEG]
- add [es:SCR_IDX],ax
- adc word [es:SCR_IDX+2],0
- pop ax
- pop es
 .out:
  pop di
  pop si
  pop dx
  pop cx
  pop bx
- add sp,4                        ; wuerde CF loeschen, daher ST_T1
+ add sp,2                        ; wuerde CF loeschen, daher ST_T1
  pop bp
  cmp byte [ST_T1],0
  je .ret_err
@@ -653,88 +626,153 @@ file_read:
  stc
  ret
 
-; Kapitelzahl von Buch AL -> AL (aus Buchtabelle im Puffer)
+; Kapitelzahl von Buch AL -> AL (statische Tabelle im Codesegment,
+; unabhaengig von BIBEL.DAT und jedem Puffer)
 book_chapters:
  push bx
- push es
  xor ah,ah
  mov bx,ax
  add ax,bx
  add ax,bx                       ; AX = Buch*3
  mov bx,ax
- mov es,[ST_BUFSEG]
- mov al,[es:SCR_BOOKTAB+bx]
- pop es
+ mov al,[cs:book_meta+bx]
  pop bx
  ret
 
-; Erstes globales Kapitel von Buch AL -> AX
+; Erstes globales Kapitel von Buch AL -> AX (Codesegment)
 book_first:
  push bx
- push es
  xor ah,ah
  mov bx,ax
  add ax,bx
  add ax,bx
  mov bx,ax
- mov es,[ST_BUFSEG]
- mov ax,[es:SCR_BOOKTAB+bx+1]
- pop es
+ mov ax,[cs:book_meta+bx+1]
  pop bx
  ret
 
-; Globales Kapitel aus ST_BOOK/ST_CHAP -> ST_GLOBCHAP
+; Globales Kapitel aus ST_LD_BOOK/ST_LD_CHAP -> ST_GLOBCHAP
 compute_globchap:
- mov al,[ST_BOOK]
+ mov al,[ST_LD_BOOK]
  call book_first
  xor bh,bh
- mov bl,[ST_CHAP]
+ mov bl,[ST_LD_CHAP]
  dec bx
  add ax,bx
  mov [ST_GLOBCHAP],ax
  ret
 
-; Indexeintrag aus dem Cache (2. Segment) holen:
-; ST_GLOBCHAP/ST_LOADTRANS -> Daten-Offset ST_FS_HI:ST_FS_LO,
-; komprimierte Laenge ST_T7, Rohlaenge ST_T8.
-index_entry:
+; Indexeintrag frisch aus der Datei lesen (kein Cache):
+; ST_GLOBCHAP/ST_LOADTRANS -> Datensatz-Offset ST_FS_HI:ST_FS_LO,
+; komprimierte Laenge ST_T7, Rohlaenge ST_T8. CF=Fehler.
+read_index_entry:
+ push ax
  push bx
- push es
  mov ax,[ST_GLOBCHAP]
  add ax,ax
  xor bh,bh
  mov bl,[ST_LOADTRANS]
  add ax,bx
  mov cl,3
- shl ax,cl
- mov bx,ax
- mov es,[ST_BUFSEG2]
- mov ax,[es:BUF_INDEX+bx]
+ shl ax,cl                       ; (glob*2+trans)*8
+ add ax,214                      ; Index-Offset
  mov [ST_FS_LO],ax
- mov ax,[es:BUF_INDEX+bx+2]
+ mov word [ST_FS_HI],0
+ call file_pos_abs
+ jc .err
+ mov ax,[ST_BUFSEG]
+ mov [ST_FR_SEG],ax
+ mov word [ST_FR_OFF],SCR_IDX
+ mov word [ST_FR_LEN],8
+ call file_read
+ jc .err
+ push es
+ mov es,[ST_BUFSEG]
+ mov ax,[es:SCR_IDX]
+ mov [ST_FS_LO],ax
+ mov ax,[es:SCR_IDX+2]
  mov [ST_FS_HI],ax
- mov ax,[es:BUF_INDEX+bx+4]
+ mov ax,[es:SCR_IDX+4]
  mov [ST_T7],ax
- mov ax,[es:BUF_INDEX+bx+6]
+ mov ax,[es:SCR_IDX+6]
  mov [ST_T8],ax
  pop es
+ cmp word [ST_T7],0
+ je .err
+ cmp word [ST_T7],8192
+ ja .err
+ cmp word [ST_T8],0
+ je .err
+ cmp word [ST_T8],16384
+ ja .err
+ clc
+ jmp .out
+.err:
+ stc
+.out:
  pop bx
+ pop ax
  ret
 
-; Eine Uebersetzung laden. Die Datei muss offen und auf den Daten
-; positioniert sein (sequentielles Lesen, s. init_data).
-; ST_GLOBCHAP, ST_LOADTRANS, ST_LD_DEST. AX=Rohlaenge, CF=Fehler.
-load_trans:
+; Datensatzkopf an aktueller Dateiposition lesen und gegen die
+; Erwartung pruefen: ST_LD_BOOK/ST_LD_CHAP/ST_LOADTRANS muessen
+; mit Buch/Kapitel/Uebersetzung im Kopf uebereinstimmen.
+; Setzt ST_T7/ST_T8 (Laengen aus dem Kopf). CF=Fehler/Abweichung.
+read_record_header:
+ push es
+ mov ax,[ST_BUFSEG]
+ mov [ST_FR_SEG],ax
+ mov word [ST_FR_OFF],SCR_HDR
+ mov word [ST_FR_LEN],16
+ call file_read
+ jc .err
+ mov es,[ST_BUFSEG]
+ cmp word [es:SCR_HDR],0x5247    ; "GR"
+ jne .err
+ cmp byte [es:SCR_HDR+2],2       ; Version
+ jne .err
+ mov al,[ST_LOADTRANS]
+ cmp [es:SCR_HDR+3],al
+ jne .err
+ mov al,[ST_LD_BOOK]
+ cmp [es:SCR_HDR+4],al
+ jne .err
+ mov al,[ST_LD_CHAP]
+ cmp [es:SCR_HDR+5],al
+ jne .err
+ cmp byte [es:SCR_HDR+6],0       ; Verszahl
+ je .err
+ mov ax,[es:SCR_HDR+8]
+ mov [ST_T7],ax
+ mov ax,[es:SCR_HDR+10]
+ mov [ST_T8],ax
+ pop es
+ cmp word [ST_T7],0
+ je .err2
+ cmp word [ST_T7],8192
+ ja .err2
+ cmp word [ST_T8],0
+ je .err2
+ cmp word [ST_T8],16384
+ ja .err2
+ clc
+ ret
+.err:
+ pop es
+.err2:
+ stc
+ ret
+
+; Datensatz an aktueller Position (Kopf schon gelesen/geprueft)
+; laden: komprimierte Daten lesen, entpacken nach ST_LD_DEST,
+; CRC16, Verszahl und Zeichensatz verifizieren.
+; AX=Rohlaenge, CF=Fehler. Falscher/Salat-Text kommt nie durch.
+finish_record:
  push bx
  push cx
  push dx
  push si
  push di
- call index_entry
- cmp word [ST_T7],8192
- ja .err
- cmp word [ST_T8],16384
- ja .err
  mov ax,[ST_BUFSEG]
  mov [ST_FR_SEG],ax
  mov word [ST_FR_OFF],BUF_COMP
@@ -742,13 +780,34 @@ load_trans:
  mov [ST_FR_LEN],ax
  call file_read
  jc .err
- cmp ax,[ST_T7]
- jne .err
  mov si,BUF_COMP
  mov di,[ST_LD_DEST]
  mov cx,[ST_T7]
  mov dx,[ST_T8]
  call lz77_decompress
+ jc .err
+ mov si,[ST_LD_DEST]
+ mov cx,[ST_T8]
+ call crc16_buf
+ push es
+ mov es,[ST_BUFSEG]
+ cmp ax,[es:SCR_HDR+12]          ; CRC16 des Rohtexts
+ pop es
+ jne .err
+ mov si,[ST_LD_DEST]
+ mov cx,[ST_T8]
+ call count_verses
+ push es
+ mov es,[ST_BUFSEG]
+ xor bh,bh
+ mov bl,[es:SCR_HDR+6]           ; Verszahl aus dem Kopf
+ pop es
+ cmp ax,bx
+ jne .err
+ mov si,[ST_LD_DEST]
+ mov cx,[ST_T8]
+ call validate_text
+ jc .err
  mov ax,[ST_T8]
  clc
  jmp .out
@@ -763,9 +822,81 @@ load_trans:
  pop bx
  ret
 
+; Einen Datensatz (ST_LD_BOOK/ST_LD_CHAP/ST_LOADTRANS) ueber den
+; Index positionieren, Kopf gegen Index und Erwartung pruefen,
+; dann finish_record. AX=Rohlaenge, CF=Fehler.
+load_record:
+ push bx
+ push cx
+ call compute_globchap
+ call read_index_entry
+ jc .err
+ push word [ST_T7]               ; Index-Laengen merken
+ push word [ST_T8]
+ call file_pos_abs               ; auf Datensatzkopf
+ jc .err_pop
+ call read_record_header         ; setzt T7/T8 aus dem Kopf
+ jc .err_pop
+ pop ax
+ cmp ax,[ST_T8]
+ jne .err_pop1
+ pop ax
+ cmp ax,[ST_T7]
+ jne .err
+ call finish_record
+ jmp .out
+.err_pop:
+ add sp,4
+ jmp .err
+.err_pop1:
+ add sp,2
+.err:
+ xor ax,ax
+ stc
+.out:
+ pop cx
+ pop bx
+ ret
+
+; CRC16-CCITT ueber SI/CX im Puffer -> AX
+crc16_buf:
+ push bx
+ push cx
+ push dx
+ push si
+ push es
+ mov es,[ST_BUFSEG]
+ mov ax,0xffff
+ test cx,cx
+ jz .done
+.byte_loop:
+ mov dh,[es:si]
+ inc si
+ xor ah,dh
+ push cx
+ mov cx,8
+.bit_loop:
+ shl ax,1
+ jnc .no_poly
+ xor ax,0x1021
+.no_poly:
+ loop .bit_loop
+ pop cx
+ loop .byte_loop
+.done:
+ pop es
+ pop si
+ pop dx
+ pop cx
+ pop bx
+ ret
+
 ; LZ77 entpacken: SI=Quelle, DI=Ziel (beide im Puffer), CX=komp. Laenge,
 ; DX=Rohlaenge. Steuerbyte <128: Literalfolge Laenge+1. >=128: Match
 ; Laenge (b&0Fh)+3, Offset (((b>>4)&7)<<8|naechstes Byte)+1.
+; CF=1, wenn der Strom nicht exakt die Rohlaenge ergibt oder ein
+; Match vor den Zielanfang zeigt (falsche Dateiposition/Beschädigung
+; darf nicht als Buchstabensalat angezeigt werden).
 lz77_decompress:
  push bp
  mov bp,sp
@@ -784,9 +915,9 @@ lz77_decompress:
  push cx                         ; [bp-18] Quellenende
 .loop:
  cmp di,[bp-16]
- jae .done
+ jae .done_ok
  cmp si,[bp-18]
- jae .done
+ jae .err                        ; Quelle leer, Ziel nicht voll
  mov al,[es:si]
  inc si
  cmp al,128
@@ -795,9 +926,15 @@ lz77_decompress:
  xor ah,ah
  inc ax                          ; Laenge 1..128
  mov cx,ax
+ mov bx,[bp-16]
+ sub bx,di
+ cmp cx,bx
+ ja .err                         ; Literal ueber Zielende
+ mov bx,[bp-18]
+ sub bx,si
+ cmp cx,bx
+ ja .err                         ; Literal ueber Quellenende
 .lit:
- cmp di,[bp-16]
- jae .done
  mov al,[es:si]
  inc si
  mov [es:di],al
@@ -805,6 +942,8 @@ lz77_decompress:
  loop .lit
  jmp .loop
 .match:
+ cmp si,[bp-18]
+ jae .err                        ; zweites Match-Byte fehlt
  mov ah,al
  and al,0x0f
  xor bh,bh
@@ -820,22 +959,32 @@ lz77_decompress:
  mov al,[es:si]
  inc si
  inc ax                          ; AX = Offset 1..2048
+ mov cx,di
+ sub cx,ax
+ jc .err                         ; Quelle vor Pufferanfang
+ push ax
+ mov ax,[bp-16]
+ sub ax,[bp-8]                   ; Zielanfang
+ cmp cx,ax
+ pop ax
+ jb .err                         ; Match vor Zielanfang
+ mov cx,[bp-16]
+ sub cx,di
+ cmp bx,cx
+ ja .err                         ; Match ueber Zielende
  push si
  mov si,di
  sub si,ax                       ; Quelle im Zielpuffer
  mov cx,bx
 .mcopy:
- cmp di,[bp-16]
- jae .mdone
  mov al,[es:si]
  inc si
  mov [es:di],al
  inc di
  loop .mcopy
-.mdone:
  pop si
  jmp .loop
-.done:
+.done_ok:
  add sp,4
  pop es
  pop di
@@ -845,30 +994,109 @@ lz77_decompress:
  pop bx
  pop ax
  pop bp
+ clc
+ ret
+.err:
+ add sp,4
+ pop es
+ pop di
+ pop si
+ pop dx
+ pop cx
+ pop bx
+ pop ax
+ pop bp
+ stc
  ret
 
-; Aktuelles Kapitel (beide Uebersetzungen) laden, Verszahl zaehlen.
-load_current_chapter:
- cmp byte [ST_DATOK],0
- jne .done
- call compute_globchap
- call open_bibel
- jc .load_err
- ; Auf Luther-Daten seeken (vorwaerts ab Dateianfang), dann beide
- ; Uebersetzungen hintereinander lesen (Daten liegen sequentiell).
+; Entpackten Kapiteltext pruefen: SI=Anfang, CX=Laenge.
+; Nur druckbare ASCII-Zeichen, GEOS-Umlaute (80/85/86/8A/9A/9F/A7)
+; und typografische Anfuehrungszeichen (D2..D5) plus 0Ah als
+; Versende. Alles andere = falsche Position/Beschaedigung.
+validate_text:
+ push bx
+ push cx
+ push si
+ push es
+ test cx,cx
+ jz .err
+ mov es,[ST_BUFSEG]
+ mov bx,si
+ add bx,cx
+ cmp byte [es:bx-1],0x0a
+ jne .err
+ xor bx,bx                       ; BX = Verszahl
+.loop:
+ mov al,[es:si]
+ cmp al,0x0a
+ je .newline
+ cmp al,32
+ jb .err
+ cmp al,126
+ jbe .next
+ cmp al,0x80
+ je .next
+ cmp al,0x85
+ je .next
+ cmp al,0x86
+ je .next
+ cmp al,0x8a
+ je .next
+ cmp al,0x9a
+ je .next
+ cmp al,0x9f
+ je .next
+ cmp al,0xa7
+ je .next
+ cmp al,0xd2
+ jb .err
+ cmp al,0xd5
+ ja .err
+ jmp .next
+.newline:
+ inc bx
+.next:
+ inc si
+ loop .loop
+ test bx,bx
+ jz .err
+ clc
+ jmp .out
+.err:
+ stc
+.out:
+ pop es
+ pop si
+ pop cx
+ pop bx
+ ret
+
+; Beide Uebersetzungen des Zielkapitels (ST_LD_BOOK/ST_LD_CHAP)
+; laden und verifizieren. Setzt ST_RAWL/ST_RAWE/ST_VERSECOUNT
+; nur bei Erfolg. CF=Fehler (Pufferinhalt dann ungueltig).
+load_both:
+ push bx
+ push cx
  mov byte [ST_LOADTRANS],0
- call index_entry
- call seek_data_offset
  mov word [ST_LD_DEST],BUF_L
- call load_trans
- mov [ST_RAWL],ax
- jc .load_err_close
+ call load_record
+ jc .err
+ push ax                         ; Rohlaenge Luther
  mov byte [ST_LOADTRANS],1
  mov word [ST_LD_DEST],BUF_E
- call load_trans
+ ; Elberfelder-Datensatz folgt direkt auf Luther: sequentiell
+ ; lesen (Kopf wird verifiziert), sonst ueber Index als Rueckfall
+ call read_record_header
+ jc .elb_index
+ call finish_record
+ jnc .elb_done
+.elb_index:
+ call load_record
+ jc .err_pop
+.elb_done:
  mov [ST_RAWE],ax
- jc .load_err_close
- call close_bibel
+ pop ax
+ mov [ST_RAWL],ax
  mov si,BUF_L
  mov cx,[ST_RAWL]
  call count_verses
@@ -881,24 +1109,91 @@ load_current_chapter:
  mov ax,[ST_T1]
 .max_ok:
  mov [ST_VERSECOUNT],al
+ clc
+ jmp .out
+.err_pop:
+ add sp,2
+.err:
+ stc
+.out:
+ pop cx
+ pop bx
+ ret
+
+; Zielkapitel (ST_LD_BOOK/ST_LD_CHAP) transaktional laden:
+; Kopfzeile (ST_BOOK/ST_CHAP) wird erst nach verifiziertem Laden
+; beider Spalten umgestellt. Bei Fehler ein Neuversuch mit
+; frisch geoeffneter Datei; danach wird das bisherige Kapitel
+; wieder geladen (oder der Text geleert) und eine klare Meldung
+; gesetzt - nie falscher Text unter falscher Kopfzeile.
+; Rueckgabe CF=1, wenn das Zielkapitel nicht geladen wurde.
+load_current_chapter:
+ cmp byte [ST_DATOK],0
+ jne .dat_err
+ push bp
+ mov bp,sp
+ push bx
+ push cx
+ xor bh,bh
+ mov bl,[ST_BOOK]
+ push bx                         ; [bp-6] bisheriges Buch
+ mov bl,[ST_CHAP]
+ push bx                         ; [bp-8] bisheriges Kapitel
+ call load_both
+ jnc .commit
+ ; Neuversuch mit frisch geoeffneter Datei
+ call close_bibel_real
+ call open_bibel
+ jc .restore
+ call load_both
+ jnc .commit
+.restore:
+ ; Bisheriges Kapitel wiederherstellen
+ mov bx,[bp-8]                   ; bisheriges Kapitel
+ mov [ST_LD_CHAP],bl
+ mov bx,[bp-6]                   ; bisheriges Buch
+ mov [ST_LD_BOOK],bl
+ call load_both
+ jnc .restored
+ mov word [ST_RAWL],0
+ mov word [ST_RAWE],0
+ mov byte [ST_VERSECOUNT],0
+.restored:
+ pop bx
+ pop bx
+ mov si,str_err_load
+ call set_status
+ mov byte [ST_STATUSCOL],COL_RED
+ pop cx
+ pop bx
+ pop bp
+ stc
+ ret
+.commit:
+ pop bx
+ pop bx
+ mov al,[ST_LD_BOOK]
+ mov [ST_BOOK],al
+ mov al,[ST_LD_CHAP]
+ mov [ST_CHAP],al
  cmp byte [ST_TOPVERSE],1
  jae .top_lo_ok
  mov byte [ST_TOPVERSE],1
 .top_lo_ok:
  mov al,[ST_VERSECOUNT]
  test al,al
- jz .done
+ jz .ok
  cmp [ST_TOPVERSE],al
- jbe .done
+ jbe .ok
  mov [ST_TOPVERSE],al
-.done:
+.ok:
+ pop cx
+ pop bx
+ pop bp
+ clc
  ret
-.load_err_close:
- call close_bibel
-.load_err:
- mov si,str_err_load
- call set_status
- mov byte [ST_STATUSCOL],COL_RED
+.dat_err:
+ stc
  ret
 
 ; Verse zaehlen: SI=Puffer-Offset, CX=Laenge -> AX
@@ -1642,6 +1937,14 @@ draw_all:
  jbe .fs_ok
  dec byte [ST_BODYFS]
 .fs_ok:
+ cmp byte [ST_BODYFS],9
+ jae .bodyfs_lo_ok
+ mov byte [ST_BODYFS],9
+.bodyfs_lo_ok:
+ cmp byte [ST_BODYFS],16
+ jbe .bodyfs_hi_ok
+ mov byte [ST_BODYFS],16
+.bodyfs_hi_ok:
  mov al,[ST_BODYFS]
  mov [ST_FSIZE],al
  xor ah,ah
@@ -1787,6 +2090,8 @@ draw_error:
  mov word [ST_TY],60
  cmp byte [ST_DATOK],2
  je .mem
+ cmp byte [ST_DATOK],3
+ je .corrupt
  mov si,str_err_dat1
  call text_str
  mov word [ST_TX],10
@@ -1800,6 +2105,18 @@ draw_error:
  ret
 .mem:
  mov si,str_err_mem
+ call text_str
+ ret
+.corrupt:
+ mov si,str_err_corrupt1
+ call text_str
+ mov word [ST_TX],10
+ mov word [ST_TY],90
+ mov si,str_err_corrupt2
+ call text_str
+ mov word [ST_TX],10
+ mov word [ST_TY],130
+ mov si,str_err_dat3
  call text_str
  ret
 
@@ -1855,16 +2172,30 @@ draw_read:
  add ax,[ST_LH]
  add ax,4
  mov [bp-2],ax                   ; y
- ; Kapazitaet in Prozent: (colw-30)*76/Punktgroesse (Berkeley ist
- ; breiter als die Schaetztabelle, daher konservativ)
+ ; Kapazitaet in Prozent: (colw-30)*68/Punktgroesse (Berkeley ist
+ ; breiter als die Schaetztabelle, daher konservativ; mit 76 lief
+ ; der Text im kleinen Fenster rechts aus dem Fenster). 32-bit:
+ ; DX aus mul NICHT loeschen (maximiert einspaltig lief das Produkt
+ ; ueber 16 bit und ergab eine schmale Textsaeule). Ergebnis
+ ; klemmen, damit nie eine Saeule oder Ueberlauf entsteht.
  mov ax,[ST_COLW]
  sub ax,30
- mov bx,76
- mul bx
+ jnc .cap_w_ok
+ xor ax,ax
+.cap_w_ok:
+ mov bx,68
+ mul bx                          ; DX:AX = (colw-30)*68
  xor bh,bh
  mov bl,[ST_BODYFS]
- xor dx,dx
- div bx
+ div bx                          ; AX = Kapazitaet in Prozent
+ cmp ax,900
+ jae .cap_lo_ok
+ mov ax,900
+.cap_lo_ok:
+ cmp ax,5200
+ jbe .cap_hi_ok
+ mov ax,5200
+.cap_hi_ok:
  mov [bp-14],ax
  mov [ST_WV_CAP],ax
  ; Trennlinie
@@ -2402,12 +2733,18 @@ set_status:
  mov es,[ST_BUFSEG]
  mov di,SCR_STATUS
 .copy:
+ cmp di,SCR_STATUS+95
+ jae .term
  mov al,[cs:si]
  mov [es:di],al
  inc si
  inc di
  test al,al
  jnz .copy
+ jmp .out
+.term:
+ mov byte [es:di],0
+.out:
  pop es
  pop di
  pop si
@@ -2429,17 +2766,25 @@ status_append_cs:
  mov es,[ST_BUFSEG]
  mov di,SCR_STATUS
 .find_end:
+ cmp di,SCR_STATUS+95
+ jae .term
  cmp byte [es:di],0
  je .copy
  inc di
  jmp .find_end
 .copy:
+ cmp di,SCR_STATUS+95
+ jae .term
  mov al,[cs:si]
  mov [es:di],al
  inc si
  inc di
  test al,al
  jnz .copy
+ jmp .out
+.term:
+ mov byte [es:di],0
+.out:
  pop es
  pop di
  pop si
@@ -2455,6 +2800,8 @@ status_append_num:
  mov es,[ST_BUFSEG]
  mov di,SCR_STATUS
 .find_end:
+ cmp di,SCR_STATUS+90
+ jae .digits
  cmp byte [es:di],0
  je .digits
  inc di
@@ -2484,49 +2831,78 @@ status_append_num:
  ret
 
 ; ---------------------------------------------------------------- Aktionen
-goto_chapter:                     ; ST_BOOK/ST_CHAP gesetzt, Vers AL (0=Anfang)
+goto_chapter:                     ; ST_LD_BOOK/ST_LD_CHAP = Ziel, AL=Vers (0=Anfang)
  push ax
+ ; Bereichspruefung gegen die statische Buchtabelle: kein
+ ; ungueltiges Buch/Kapitel laden oder anzeigen ("2. Mose 254").
+ cmp byte [ST_LD_BOOK],66
+ jae .invalid
+ cmp byte [ST_LD_CHAP],1
+ jb .invalid
+ mov al,[ST_LD_BOOK]
+ call book_chapters
+ cmp [ST_LD_CHAP],al
+ ja .invalid
  call status_clear
- call load_current_chapter
+ call load_current_chapter       ; stellt Kopfzeile erst bei Erfolg um
+ jc .load_failed
  pop ax
  test al,al
  jz .top1
- mov [ST_HILITE],al
  cmp al,[ST_VERSECOUNT]
- jbe .verse_ok
- ; Vers gibt es nicht
+ ja .verse_missing
+ mov [ST_HILITE],al
+ cmp al,1
+ jbe .top1_keep
+ dec al                          ; ein Vers Kontext, Ziel bleibt sichtbar
+ mov [ST_TOPVERSE],al
+ clc
+ ret
+.top1_keep:
+ mov byte [ST_TOPVERSE],1
+ clc
+ ret
+.top1:
+ mov byte [ST_HILITE],0
+ mov byte [ST_TOPVERSE],1
+ clc
+ ret
+.verse_missing:
  mov byte [ST_HILITE],0
  mov byte [ST_TOPVERSE],1
  mov si,str_err_verse
  call set_status
  mov byte [ST_STATUSCOL],COL_RED
+ clc
  ret
-.verse_ok:
- cmp al,1
- jbe .top1_keep
- dec al                          ; ein Vers Kontext, Ziel bleibt sichtbar
- mov [ST_TOPVERSE],al
+.load_failed:
+ pop ax                          ; Status/Kopfzeile bleiben beim Alten
+ stc
  ret
-.top1_keep:
- mov byte [ST_TOPVERSE],1
- ret
-.top1:
- mov byte [ST_HILITE],0
- mov byte [ST_TOPVERSE],1
+.invalid:
+ pop ax
+ mov si,str_err_stelle
+ call set_status
+ mov byte [ST_STATUSCOL],COL_RED
+ stc
  ret
 
 chapter_next:
  mov al,[ST_BOOK]
+ mov [ST_LD_BOOK],al
+ mov al,[ST_CHAP]
+ mov [ST_LD_CHAP],al
+ mov al,[ST_BOOK]
  call book_chapters
  cmp [ST_CHAP],al
  jae .next_book
- inc byte [ST_CHAP]
+ inc byte [ST_LD_CHAP]
  jmp .go
 .next_book:
  cmp byte [ST_BOOK],65
  jae .done
- inc byte [ST_BOOK]
- mov byte [ST_CHAP],1
+ inc byte [ST_LD_BOOK]
+ mov byte [ST_LD_CHAP],1
 .go:
  xor al,al
  call goto_chapter
@@ -2534,17 +2910,21 @@ chapter_next:
  ret
 
 chapter_prev:
+ mov al,[ST_BOOK]
+ mov [ST_LD_BOOK],al
+ mov al,[ST_CHAP]
+ mov [ST_LD_CHAP],al
  cmp byte [ST_CHAP],1
  jbe .prev_book
- dec byte [ST_CHAP]
+ dec byte [ST_LD_CHAP]
  jmp .go
 .prev_book:
  cmp byte [ST_BOOK],0
  je .done
- dec byte [ST_BOOK]
- mov al,[ST_BOOK]
+ dec byte [ST_LD_BOOK]
+ mov al,[ST_LD_BOOK]
  call book_chapters
- mov [ST_CHAP],al
+ mov [ST_LD_CHAP],al
 .go:
  xor al,al
  call goto_chapter
@@ -2633,16 +3013,22 @@ verse_up:
 ; Entprellung als Sicherung: Das Loslassen wird schon ueber DL Bit0
 ; ignoriert (s. kbd_char). Dieselbe Taste innerhalb der Sperrzeit nur
 ; einmal annehmen: Funktionstasten 0,35 s (kein Doppel-Schalten durch
-; Tastenwiederholung), Eingabezeichen 0,05 s (Doppelbuchstaben wie in
-; "Himmel" gehen damit immer). Rueckgabe CF=1: Taste ignorieren.
-; AL = Taste, AH = 1 wenn Eingabezeichen.
+; Tastenwiederholung), Buchstaben gar nicht (Doppelbuchstaben wie
+; in "Philipper" gehen damit immer), Satzzeichen/Ziffern 0,15 s (gegen
+; doppelt gelieferte Zeichen wie "Joh 3,**" auf Johannes' System).
+; Rueckgabe CF=1: Taste ignorieren.
+; AL = Taste, AH = 1 Buchstabe, 2 Satzzeichen/Ziffer, 0 Funktion.
 debounce:
+ push bp
+ mov bp,sp
+ sub sp,4                        ; [bp-2]=jetzt low, [bp-4]=jetzt high
  push bx
  push cx
  push dx
  mov bl,al
  mov bh,ah
- ; Jetzt in Hundertsteln seit Mitternacht -> ST_TMP32
+ ; Jetzt in Hundertsteln seit Mitternacht -> Stack (nicht
+ ; ST_TMP32, das ist die Dateiposition)
  push bx
  mov ah,0x2c
  int 0x21                        ; CH=Std CL=Min DH=Sek DL=1/100
@@ -2660,34 +3046,41 @@ debounce:
  mov bx,100
  push dx
  mul bx
- mov [ST_TMP32],ax
+ mov [bp-2],ax
  mov cx,dx
  pop ax
  mul bx
  add ax,cx
- mov [ST_TMP32+2],ax
+ mov [bp-4],ax
  pop dx
  xor ah,ah
  mov al,dh
  mov bx,100
  mul bx
- add [ST_TMP32],ax
- adc word [ST_TMP32+2],0
+ add [bp-2],ax
+ adc word [bp-4],0
  xor ah,ah
  mov al,dl
- add [ST_TMP32],ax
- adc word [ST_TMP32+2],0
+ add [bp-2],ax
+ adc word [bp-4],0
  pop bx
  cmp bl,[ST_LASTKEY]
  jne .accept
- mov ax,[ST_TMP32]
+ mov ax,[bp-2]
  sub ax,[ST_LASTKEY_CS]
- mov dx,[ST_TMP32+2]
+ mov dx,[bp-4]
  sbb dx,[ST_LASTKEY_CS+2]
  jnz .accept
  cmp bh,0
  je .func_key
- cmp ax,5
+ cmp bh,2
+ je .punct_key
+ jmp .accept                     ; Buchstaben nie entprellen:
+ ;                               ; Doppelbuchstaben (Philipper, Himmel)
+ ;                               ; muessen immer gehen; Druecken/Loslassen
+ ;                               ; trennt DL Bit0 im kbd_char
+.punct_key:
+ cmp ax,15
  jb .ignore
  jmp .accept
 .func_key:
@@ -2695,18 +3088,26 @@ debounce:
  jb .ignore
 .accept:
  mov [ST_LASTKEY],bl
- mov ax,[ST_TMP32]
+ mov ax,[bp-2]
  mov [ST_LASTKEY_CS],ax
- mov ax,[ST_TMP32+2]
+ mov ax,[bp-4]
  mov [ST_LASTKEY_CS+2],ax
- clc
+ mov byte [ST_T1],1
  jmp .out
 .ignore:
- stc
+ mov byte [ST_T1],0
 .out:
  pop dx
  pop cx
  pop bx
+ add sp,4                        ; wuerde CF loeschen, daher ST_T1
+ pop bp
+ cmp byte [ST_T1],0
+ je .ret_ignore
+ clc
+ ret
+.ret_ignore:
+ stc
  ret
 
 ; Ist AL ein Eingabezeichen? CF=1 ja. (Buchstaben, Ziffern, Satzzeichen,
@@ -2742,6 +3143,7 @@ is_input_char:
 kbd_char:
  push es
  pop ds
+ call refresh_segments
  test dl,0x01
  jnz .done                       ; Loslassen (DL Bit0, im Test: Druck=4,
  ;                               ; Wiederholung=2, Loslassen=1) ignorieren
@@ -2771,7 +3173,24 @@ kbd_char:
  call page_down
  jmp .redraw
 .not_space:
+ ; Buchstaben/Ziffern nie entprellen (Philipper, Offenbarung 22),
+ ; nur Satzzeichen strenger (gegen "Joh 3,**")
+ mov ah,2
+ cmp al,'0'
+ jb .debounce_input
+ cmp al,'9'
+ jbe .letter_key
+ cmp al,'A'
+ jb .debounce_input
+ cmp al,'Z'
+ jbe .letter_key
+ cmp al,'a'
+ jb .debounce_input
+ cmp al,'z'
+ ja .debounce_input
+.letter_key:
  mov ah,1
+.debounce_input:
  call debounce
  jc .done
  mov al,cl                       ; Zeichen (Entprellung zerstoert AL)
@@ -2838,8 +3257,8 @@ kbd_char:
  jmp .redraw
 .enter_book:
  mov al,[ST_SELBOOK]
- mov [ST_BOOK],al
- mov byte [ST_CHAP],1
+ mov [ST_LD_BOOK],al
+ mov byte [ST_LD_CHAP],1
  mov byte [ST_MODE],MODE_READ
  xor al,al
  call goto_chapter
@@ -3003,14 +3422,26 @@ hit_jump:
  mov es,[ST_BUFSEG2]
  mov bx,ax
  mov al,[es:bx]
- mov [ST_BOOK],al
+ cmp al,66
+ jae .bad_hit
+ mov [ST_LD_BOOK],al
  mov al,[es:bx+1]
- mov [ST_CHAP],al
+ test al,al
+ jz .bad_hit
+ mov [ST_LD_CHAP],al
  mov al,[es:bx+2]
+ test al,al
+ jz .bad_hit
  pop es
  mov byte [ST_MODE],MODE_READ
- call goto_chapter               ; AL = Vers
+ call goto_chapter               ; AL = Vers, prueft Kapitelbereich
 .done:
+ ret
+.bad_hit:
+ pop es
+ mov si,str_err_load
+ call set_status
+ mov byte [ST_STATUSCOL],COL_RED
  ret
 
 ; Eingabe ausfuehren (Stelle oder Wort)
@@ -3036,6 +3467,7 @@ execute_input:
 start_select:
  push es
  pop ds
+ call refresh_segments
  cmp byte [ST_DATOK],0
  jne .done
  push bx
@@ -3136,9 +3568,9 @@ start_select:
  add ax,[ST_T3]
  cmp ax,66
  jae .done_pop
- mov [ST_BOOK],al
+ mov [ST_LD_BOOK],al
  mov [ST_SELBOOK],al
- mov byte [ST_CHAP],1
+ mov byte [ST_LD_CHAP],1
  mov byte [ST_MODE],MODE_READ
  xor al,al
  call goto_chapter
@@ -3249,6 +3681,8 @@ normalize_name:
  push di
  push es
  mov es,[ST_BUFSEG]
+ mov dx,di
+ add dx,46                       ; Zielgrenze (Puffer 48 Byte)
  xor bx,bx                       ; gelesene Zeichen
 .loop:
  test cx,cx
@@ -3286,22 +3720,32 @@ normalize_name:
  je .expand_ue
  cmp al,0xa7
  je .expand_ss
+ cmp di,dx
+ ja .done
  mov [es:di],al
  inc di
  jmp .loop
 .expand_ae:
+ cmp di,dx
+ jae .done
  mov word [es:di],'ea'           ; "ae" little endian
  add di,2
  jmp .loop
 .expand_oe:
+ cmp di,dx
+ jae .done
  mov word [es:di],'eo'
  add di,2
  jmp .loop
 .expand_ue:
+ cmp di,dx
+ jae .done
  mov word [es:di],'eu'
  add di,2
  jmp .loop
 .expand_ss:
+ cmp di,dx
+ jae .done
  mov word [es:di],'ss'
  add di,2
  jmp .loop
@@ -3424,12 +3868,13 @@ parse_stelle:
  cmp word [bp-6],1
  jb .fail
  mov ax,[bp-4]
- mov [ST_BOOK],al
+ mov [ST_LD_BOOK],al
  mov ax,[bp-6]
- mov [ST_CHAP],al
+ mov [ST_LD_CHAP],al
  mov byte [ST_MODE],MODE_READ
  mov ax,[bp-8]
  call goto_chapter               ; AL = Vers (0=Anfang)
+ jc .fail
  ; Status: gefundene Stelle anzeigen, falls Vers gewaehlt
  cmp word [bp-8],0
  je .ok
@@ -3446,23 +3891,30 @@ parse_stelle:
  mov ax,[bp-8]
  call status_append_num
 .ok:
- mov byte [ST_T1],1
+ mov word [bp-10],1
  jmp .out
 .fail:
- mov byte [ST_T1],0
+ mov word [bp-10],0
 .out:
+ cmp word [bp-10],0
+ je .ret_no
  pop di
  pop si
  pop dx
  pop cx
  pop bx
- add sp,12                       ; wuerde CF loeschen, daher ST_T1
+ add sp,12
  pop bp
- cmp byte [ST_T1],0
- je .ret_no
  clc
  ret
 .ret_no:
+ pop di
+ pop si
+ pop dx
+ pop cx
+ pop bx
+ add sp,12
+ pop bp
  stc
  ret
 
@@ -3498,6 +3950,8 @@ parse_rest:
  cmp al,':'
  je .verse
  cmp al,'.'
+ je .verse
+ cmp al,'*'
  je .verse
  jmp .err
 .verse:
@@ -3617,14 +4071,16 @@ search_word:
  mov byte [ST_MODE],MODE_SEARCH
  mov word [ST_SEARCHCHAP],0
  call redraw_full
- ; Datei oeffnen und auf das erste Kapitel positionieren, danach
- ; nur noch vorwaerts lesen/ueberspringen.
+ ; Datei oeffnen und sequentiell alle Datensaetze lesen: Jeder
+ ; Kopf wird gegen Buch/Kapitel/Uebersetzung verifiziert, Luther
+ ; wird entpackt und durchsucht, Elberfelder per FilePos relativ
+ ; uebersprungen (naechster Kopf faengt falsche Position ab).
  call open_bibel
  jc .search_done
- mov word [ST_GLOBCHAP],0
- mov byte [ST_LOADTRANS],0
- call index_entry
- call seek_data_offset
+ mov word [ST_FS_LO],19238       ; Daten-Offset
+ mov word [ST_FS_HI],0
+ call file_pos_abs
+ jc .search_done
 .chap_loop:
  mov ax,[bp-2]
  cmp ax,[ST_TOTALCH]
@@ -3637,13 +4093,18 @@ search_word:
  mov [ST_SEARCHCHAP],ax
  call redraw_full
 .no_progress:
- ; Luther-Kapitel laden
- mov ax,[bp-2]
- mov [ST_GLOBCHAP],ax
+ ; Luther-Datensatz dieses Kapitels laden + verifizieren
+ mov ax,[bp-4]
+ mov [ST_LD_BOOK],al
+ mov ax,[bp-6]
+ mov [ST_LD_CHAP],al
  mov byte [ST_LOADTRANS],0
+ call read_record_header
+ jc .search_done
  mov word [ST_LD_DEST],BUF_L
- call load_trans
+ call finish_record
  mov [ST_RAWL],ax
+ jc .search_done
  ; Verse durchgehen
  mov word [bp-8],1
  mov word [bp-10],BUF_L
@@ -3728,19 +4189,13 @@ search_word:
  inc word [bp-8]
  jmp .verse_loop
 .chap_done:
- ; Elberfelder-Daten dieses Kapitels ueberspringen
- mov ax,[bp-2]
- mov [ST_GLOBCHAP],ax
+ ; Elberfelder-Datensatz: Kopf pruefen, Daten ueberspringen
  mov byte [ST_LOADTRANS],1
- call index_entry
- ; Ueberspringen durch Lesen (relativer Seek ist unter GeoWorks
- ; ebenso unzuverlaessig wie Rueckwaerts-Seek, s. init_data)
- mov ax,[ST_BUFSEG]
- mov [ST_FR_SEG],ax
- mov word [ST_FR_OFF],BUF_COMP
+ call read_record_header
+ jc .search_done
  mov ax,[ST_T7]
- mov [ST_FR_LEN],ax
- call file_read
+ call file_skip
+ jc .search_done
  inc word [bp-2]
  inc word [bp-6]
  mov ax,[bp-4]
@@ -3752,8 +4207,11 @@ search_word:
  mov word [bp-6],1
  jmp .chap_loop
 .search_done:
- call close_bibel
  ; Aktuelles Kapitel wieder laden (Puffer wurde benutzt)
+ mov al,[ST_BOOK]
+ mov [ST_LD_BOOK],al
+ mov al,[ST_CHAP]
+ mov [ST_LD_CHAP],al
  call load_current_chapter
  cmp word [ST_HITTOTAL],0
  je .no_hits
@@ -3829,6 +4287,8 @@ prepare_terms:
  cmp al,' '
  je .term_end
  call to_lower
+ cmp di,SCR_TERMS+125
+ jae .term_end
  mov [es:di],al
  inc si
  inc di
@@ -3954,10 +4414,12 @@ str_search_title: db "Suche",0
 str_searching: db "Suche l",0x8a,"uft ... Kapitel ",0
 str_of: db " von ",0
 str_err_dat1: db "BIBEL.DAT nicht gefunden -",0
-str_err_dat2: db "bitte neben GeoBibel in WORLD legen.",0
-str_err_dat3: db "Danach GeoBibel neu starten.",0
+str_err_dat2: db "bitte in GEOWORKS\DOCUMENT\BIBEL legen",0
+str_err_dat3: db "(App in WORLD). Danach GeoBibel neu starten.",0
 str_err_load: db "Kapitel konnte nicht geladen werden.",0
 str_err_mem: db "Kein Speicher f",0x9f,"r die Puffer.",0
+str_err_corrupt1: db "BIBEL.DAT ist besch",0x8a,"digt oder unvollst",0x8a,"ndig -",0
+str_err_corrupt2: db "bitte BIBEL.DAT erneut nach DOCUMENT\BIBEL kopieren.",0
 str_hint: db "Stelle eingeben, z. B. Joh 3,16 - Tab: Wortsuche - Pfeile bl",0x8a,"ttern",0
 str_stelle_label: db "Stelle: ",0
 str_wort_label: db "Wort: ",0
@@ -3977,14 +4439,19 @@ str_btn_stelle: db "Stelle",0
 str_btn_wort: db "Wort",0
 str_btn_spalten: db "Spalten",0
 button_labels: dw str_btn_buch,str_btn_prev,str_btn_next,str_btn_stelle,str_btn_wort,str_btn_spalten
-path1: db "BIBEL.DAT",0
-path2: db "WORLD\\BIBEL.DAT",0
-path3: db "..\\WORLD\\BIBEL.DAT",0
-path4: db "GEOWORKS\\WORLD\\BIBEL.DAT",0
-path5: db "\\GEOWORKS\\WORLD\\BIBEL.DAT",0
-path6: db "C:\\GEOWORKS\\WORLD\\BIBEL.DAT",0
-path7: db "D:\\GEOWORKS\\WORLD\\BIBEL.DAT",0
-path_table: dw path1,path2,path3,path4,path5,path6,path7,0
+; Absolute Pfade zuerst, BIBEL.DAT gehoert nach
+; GEOWORKS\DOCUMENT\BIBEL (App selbst bleibt in WORLD);
+; WORLD ist nur Rueckfall fuer alte Ablage.
+path1: db "C:\GEOWORKS\DOCUMENT\BIBEL\BIBEL.DAT",0
+path2: db "D:\GEOWORKS\DOCUMENT\BIBEL\BIBEL.DAT",0
+path3: db "\GEOWORKS\DOCUMENT\BIBEL\BIBEL.DAT",0
+path4: db "C:\GEOWORKS\WORLD\BIBEL.DAT",0
+path5: db "D:\GEOWORKS\WORLD\BIBEL.DAT",0
+path6: db "\GEOWORKS\WORLD\BIBEL.DAT",0
+path7: db "DOCUMENT\BIBEL\BIBEL.DAT",0
+path8: db "WORLD\BIBEL.DAT",0
+path9: db "BIBEL.DAT",0
+path_table: dw path1,path2,path3,path4,path5,path6,path7,path8,path9,0
 ; Buecher: Name (20 Byte), Abkuerzung 1 (10), Abkuerzung 2 (10)
 book_table:
  db 49,46,32,77,111,115,101,0,0,0,0,0,0,0,0,0,0,0,0,0,49,77,111,0,0,0,0,0,0,0,71,101,110,0,0,0,0,0,0,0 ; 1. Mose
@@ -4053,4 +4520,19 @@ book_table:
  db 51,46,32,74,111,104,97,110,110,101,115,0,0,0,0,0,0,0,0,0,51,74,111,104,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 ; 3. Johannes
  db 74,117,100,97,115,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,74,117,100,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 ; Judas
  db 79,102,102,101,110,98,97,114,117,110,103,0,0,0,0,0,0,0,0,0,79,102,102,98,0,0,0,0,0,0,79,102,102,0,0,0,0,0,0,0 ; Offenbarung
+; Buchmetadaten fest im Codesegment: Kapitelzahl, erstes globales
+; Kapitel. Parser/Navigation haengen damit weder an BIBEL.DAT
+; noch an einem beweglichen Puffer.
+book_meta:
+ db 50,0,0,40,50,0,27,90,0,36,117,0,34,153,0,24,187,0
+ db 21,211,0,4,232,0,31,236,0,24,11,1,22,35,1,25,57,1
+ db 29,82,1,36,111,1,10,147,1,13,157,1,10,170,1,42,180,1
+ db 150,222,1,31,116,2,12,147,2,8,159,2,66,167,2,52,233,2
+ db 5,29,3,48,34,3,12,82,3,14,94,3,3,108,3,9,111,3
+ db 1,120,3,4,121,3,7,125,3,3,132,3,3,135,3,3,138,3
+ db 2,141,3,14,143,3,4,157,3,28,161,3,16,189,3,24,205,3
+ db 21,229,3,28,250,3,16,22,4,16,38,4,13,54,4,6,67,4
+ db 6,73,4,4,79,4,4,83,4,5,87,4,3,92,4,6,95,4
+ db 4,101,4,3,105,4,1,108,4,13,109,4,5,122,4,5,127,4
+ db 3,132,4,5,135,4,1,140,4,1,141,4,1,142,4,22,143,4
 G1_FINISH

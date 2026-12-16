@@ -62,7 +62,7 @@ if offsets:
         errors.append(f"DGROUP-Belegung {lo:#x}..{hi:#x} außerhalb 088h..0FFh")
 
 # Nur dokumentierte Kernel-Ordinale?
-documented = {0, 2, 52, 54, 58, 60, 211, 212, 330, 336, 355, 359, 366, 440, 446, 447, 489}
+documented = {0, 2, 5, 6, 211, 212, 330, 336, 355, 359, 366, 440, 446, 447, 489}
 used = {int(n) for n in re.findall(r"KCALL\s+(\d+)", src)}
 undocumented = used - documented
 if undocumented:
@@ -87,6 +87,29 @@ if src.count("db ") < 66:
 import os
 if any(f.endswith(".bib") for f in os.listdir(ROOT)):
     errors.append(".bib-Datei darf nicht im Projekt liegen")
+
+# Dateizugriff: DOS INT 21h ohne Seek, kein GEOS FileOpen/FileRead/FilePos
+# kein DOS-Seek, keine gecachte Buchtabelle/Index, DOCUMENT\\BIBEL zuerst
+undocumented = used - documented
+if undocumented:
+    errors.append(f"Nicht dokumentierte KCALL-Ordinale: {sorted(undocumented)}")
+for ordinal in (52, 54, 58, 60):
+    if ordinal in used:
+        errors.append(f"GEOS-Dateizugriff Ordinal {ordinal} vorhanden "
+                      "(Systemdialog/Kernel-Absturz, s. TESTBERICHT)")
+if "0x4200" in src:
+    errors.append("DOS-Seek vorhanden (falsche Position auf echtem System)")
+paths = re.findall(r'path[0-9]+: db "([^"]+)"', src)
+if not paths or "DOCUMENT" not in paths[0]:
+    errors.append(f"DOCUMENT\\BIBEL-Pfad muss zuerst kommen: {paths[:1]}")
+for needle in ("book_meta", "read_record_header", "crc16_buf",
+               "validate_text", "load_current_chapter"):
+    if needle not in src:
+        errors.append(f"Validierung/Transaktion fehlt: {needle}")
+if "KCALL 60" in src:
+    errors.append("FilePos noch vorhanden (Kernel-Absturz bei grossem Offset)")
+if "SCR_BOOKTAB" in src or "BUF_INDEX" in src:
+    errors.append("Gecachte Buchtabelle/Index noch vorhanden")
 
 if errors:
     print("\n".join(errors))

@@ -14,10 +14,16 @@ Die Vorschauen sind Layout-Simulationen, keine Screenshots.
 
 ## Installation
 
-`g1bibel.geo` **und** `BIBEL.DAT` zusammen in den `WORLD`-Ordner von
-GeoWorks legen (z. B. `C:\GEOWORKS\WORLD\`). Fehlt `BIBEL.DAT`, zeigt
-GeoBibel eine verständliche Meldung statt abzustürzen; danach Datei
-ablegen und GeoBibel neu starten.
+- `g1bibel.geo` in den `WORLD`-Ordner von GeoWorks legen
+  (z. B. `C:\GEOWORKS\WORLD\`).
+- `BIBEL.DAT` in `GEOWORKS\DOCUMENT\BIBEL\` legen
+  (z. B. `C:\GEOWORKS\DOCUMENT\BIBEL\BIBEL.DAT`). Dort sucht
+  GeoBibel zuerst; `WORLD` dient nur als Rückfall für alte
+  Installationen.
+
+Fehlt `BIBEL.DAT`, zeigt GeoBibel eine verständliche Meldung mit
+diesem Ablageort statt abzustürzen oder einen Systemdialog zu
+zeigen; danach Datei ablegen und GeoBibel neu starten.
 
 ## Bedienung
 
@@ -35,7 +41,8 @@ ablegen und GeoBibel neu starten.
   Stellenangabe und Textanfang (max. 400 gespeichert, Gesamtzahl wird
   angezeigt), Pfeile/Bild blättern, Eingabe oder Klick springt zur
   Stelle, Esc zurück zum Lesen. Die Suche läuft synchron mit
-  Fortschrittsanzeige und dauert in DOSBox (20.000 Cycles) ca. 15 s.
+  Fortschrittsanzeige und kann in DOSBox einige zehn Sekunden
+  dauern.
 - **Buch:** Schaltfläche „Buch“ öffnet die Liste aller 66 Bücher
   (3 Spalten), Klick oder Pfeile + Eingabe wählt Kapitel 1, Esc zurück.
 - **Spalten:** Schaltfläche „Spalten“ schaltet ein-/zweispaltig um
@@ -43,16 +50,26 @@ ablegen und GeoBibel neu starten.
   automatisch einspaltig.
 - **Eingabe:** Tippen geht in die aktive Eingabe, Rücktaste löscht,
   Esc leert bzw. geht zurück. GeoWorks liefert Druck und Loslassen als
-  Zeichen; das Loslassen wird über das DL-Flag ignoriert, dazu eine
-  Entprellung (Funktionstasten 0,35 s, Eingabezeichen 0,05 s), damit
-  Doppelbuchstaben wie in „Himmel“ funktionieren.
+  Zeichen; das Loslassen wird über das DL-Flag ignoriert. Dazu kommt
+  eine Entprellung nur für Funktionstasten (0,35 s) und Satzzeichen
+  (0,15 s, gegen „Joh 3,**“). Buchstaben und Ziffern werden nie
+  entprellt, damit Doppelbuchstaben und -ziffern wie in „Philipper“
+  und „Offenbarung 22“ immer funktionieren. `*` wird im
+  Stellen-Parser wie ein Komma als Vers-Trennzeichen akzeptiert.
 
 ## Texte und Quellen
 
 - Lutherbibel 1912, Quelle eBible.org, gemeinfrei (Public Domain).
 - Elberfelder Bibel 1905, Quelle getBible.net, gemeinfrei.
-- `tools/build_bibel_dat.py` erzeugt `BIBEL.DAT` (Kopf, Buchtabelle,
-  Kapitelindex, LZ77-komprimierte Kapitel beider Übersetzungen).
+- `tools/build_bibel_dat.py` erzeugt `BIBEL.DAT` im Format
+  **Version 2**: Kopf, Buchtabelle (nur für Werkzeuge), Kapitelindex
+  und je Kapitel/Übersetzung ein Datensatz mit eigenem Kopf
+  (Magic, Version, Buch-ID, Kapitel, Übersetzung, Verszahl, Längen,
+  CRC16-Prüfsumme des Rohtexts) vor dem LZ77-komprimierten Text.
+  GeoBibel verifiziert jeden Datensatz vor der Anzeige; bei einer
+  Abweichung wird einmal mit frisch geöffneter Datei neu versucht,
+  danach erscheint eine klare Fehlermeldung statt falschem Text
+  oder Buchstabensalat.
 
 ## Eigene Übersetzungen / SongBeamer
 
@@ -92,31 +109,56 @@ Token `G1GB`, Name `g1bibel`, Langname `GeoBibel`, Startgröße 640×460,
 
 ## Annahmen und Grenzen
 
-- Dateizugriff über DOS INT 21h (Öffnen/Lesen/Seek/Schließen) mit
-  Pfadliste (`BIBEL.DAT`, `WORLD\BIBEL.DAT`, `..\WORLD\BIBEL.DAT`,
-  `GEOWORKS\WORLD\BIBEL.DAT`, `\GEOWORKS\WORLD\BIBEL.DAT`,
-  `C:\GEOWORKS\WORLD\BIBEL.DAT`, `D:\GEOWORKS\WORLD\BIBEL.DAT`),
-  danach GEOS `FileOpen` (Ordinal 52, AL=40h) als Rückfall.
-- DOS-Speicher (AH=48h) geht unter GeoWorks nicht (Fehler 8); Puffer
-  daher per `MemAlloc` (Ordinal 0, CX=8000h gesperrt angenommen).
-  Die ersten 4 KB jedes Blocks bleiben frei (Schreiben an Offset 0
+- **Ablage:** App in `WORLD`, `BIBEL.DAT` in
+  `GEOWORKS\DOCUMENT\BIBEL\` (dort wird zuerst gesucht, `WORLD`
+  nur als Rückfall). Absolute Pfade zuerst (`C:\...`, `D:\...`,
+  `\GEOWORKS\...`), relative Varianten zuletzt, weil ein relativer
+  Pfad nach Verzeichniswechsel ins Leere zeigen kann.
+- **Dateizugriff nur über DOS INT 21h** (Öffnen/Lesen/Schließen),
+  **kein Seek**: Absoluter DOS-Seek landete auf echtem GeoWorks
+  1.2.8 an falscher Position, GEOS-`FileOpen` erzeugte dort einen
+  Systemdialog, und GEOS-`FileRead`/`FilePos` stürzten in der
+  DOSBox-Testumgebung bei großer Dateiposition (Johannes 1,
+  3,97 MB) mit fataler Division durch 0 im Kernel ab.
+  Positioniert wird daher nur durch Vorwärts-Lesen in
+  8-KB-Häppchen; ein Rückwärtssprung schließt die Datei und
+  öffnet sie über den gemerkten Pfad neu. Kein gecachter Index
+  und keine gespeicherte Dateiposition dienen als Wahrheitsquelle:
+  Indexeinträge werden frisch gelesen, jeder Datensatz trägt
+  Buch-/Kapitel-/Übersetzungs-ID und CRC16 und wird vor der
+  Anzeige verifiziert (siehe oben). Die Stichwortsuche liest alle
+  Datensätze sequentiell und prüft die erwartete Reihenfolge
+  gegen die statische Buchtabelle im Codesegment.
+  Kapitelwechsel ans andere Ende der Bibel kann durch das
+  Überspringen per Lesen kurz dauern.
+- **Buchmetadaten statisch:** Kapitelzahlen und erstes globales
+  Kapitel aller 66 Bücher stehen fest im Codesegment, nicht in
+  einem beweglichen Puffer. Kopfzeile, Text und Hervorhebung
+  werden erst gemeinsam übernommen, wenn beide Spalten
+  verifiziert geladen sind (transaktional); bei einem Ladefehler
+  bleibt das bisherige Kapitel stehen. Kapitelnummern werden
+  gegen die Kapitelzahl des Buchs geprüft (kein „2. Mose 254“),
+  ungültige Eingaben überschreiben den Anzeigezustand nicht.
+- **Speicher:** DOS-Speicher (AH=48h) geht unter GeoWorks nicht
+  (Fehler 8); Puffer daher per `MemAlloc` (Ordinal 0) mit
+  CX=C080h (fest + gesperrt + nullinitialisiert angefordert).
+  Es wird **nie** `MemUnlock` aufgerufen, die Segmentwerte
+  bleiben für die Lebensdauer der App gültig. (Früher wurden
+  bewegliche Puffer nach `MemUnlock` über gespeicherte Segmente
+  weiterverwendet – das war die Hauptursache für falschen Text
+  unter richtiger Kopfzeile und Buchstabensalat.) Die ersten
+  4 KB jedes Blocks bleiben frei (Schreiben an Offset 0
   zerstörte im Test den Blockkopf/Handle).
-- Rückwärts-Seek und Seek über 4 MB sind unter GeoWorks/DOSBox
-  unzuverlässig; GeoBibel hält die Datei offen, merkt sich die
-  Position, seekt nur vorwärts bzw. überspringt durch Lesen und
-  öffnet bei Rückwärtssprüngen neu. Kapitelwechsel ans andere Ende
-  der Bibel kann dadurch kurz dauern.
 - Tastatur-/Mausnachrichten 007Bh/00C3h, Pfeile VC 90h–93h,
   Bild auf/ab VC 96h/97h angenommen.
 - Textbreiten werden geschätzt (keine Textbreiten-API im SDK),
-  eher konservativ; die Spalten sind versweise synchron.
+  eher konservativ; die Spalten sind versweise synchron. Die
+  Kapazitätsformel rechnet 32-bittig und wird geklemmt, damit
+  maximiert einspaltig keine schmale Textsäule entsteht.
 - Kein Poll-Tick: Neuzeichnung nur bei Expose und Bedienaktionen,
   daher kein Flackern. Expose zeichnet mit GrBegin/EndUpdate,
   Bedien-Redraws ohne (sonst wird im Test keine Eingabe zugestellt).
 - Stichwortsuche ohne Esc-Abbruch während des Laufs (synchron).
-- Gelegentlich schlug im DOSBox-Test ein Kapitelwechsel nach vielen
-  Dateioperationen fehl („Kapitel konnte nicht geladen werden.“);
-  Stelle erneut eingeben hilft. Siehe TESTBERICHT.md.
 
 ## Dateien
 

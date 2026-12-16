@@ -8,7 +8,8 @@ import struct, sys, unicodedata
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "tools"))
-from build_bibel_dat import lz77_compress, lz77_decompress
+from build_bibel_dat import (crc16, lz77_compress, lz77_decompress,
+                             parse_record)
 
 ROOT = Path(__file__).parent.parent
 
@@ -90,11 +91,16 @@ class BibelDat:
                 "<H", self.data[off + 1:off + 3])[0])
 
     def chapter(self, book, chap, trans=0):
-        """chap 1-basiert, trans 0=Luther 1=Elberfelder -> Versliste."""
+        """chap 1-basiert, trans 0=Luther 1=Elberfelder -> Versliste.
+        Datensatzkopf (Buch/Kapitel/Uebersetzung) und CRC werden
+        wie in der App verifiziert."""
         idx = self.book_first[book] + chap - 1
         off = self.index_off + (idx * 2 + trans) * 8
         doff, clen, rlen = struct.unpack("<IHH", self.data[off:off + 8])
-        raw = lz77_decompress(self.data[doff:doff + clen], rlen)
+        hdr, raw = parse_record(self.data, doff)
+        assert (hdr["book"], hdr["chap"], hdr["trans"]) == (book, chap, trans), hdr
+        assert hdr["comp_len"] == clen and hdr["raw_len"] == rlen
+        assert hdr["verses"] == raw.count(b"\n")
         return raw.decode("mac_roman").rstrip("\n").split("\n")
 
     def search(self, words, trans=0, limit=100000):
@@ -130,6 +136,7 @@ def main():
     check("1189 Kapitel", dat.total_ch == 1189)
     check("Kapitelsumme", sum(dat.book_chapters) == 1189)
     check("Psalmen 150 Kapitel", dat.book_chapters[18] == 150)
+    check("Format Version 2", dat.version == 2)
 
     joh3 = dat.chapter(42, 3, 0)
     check("Joh 3,16 Luther", "Also hat Gott die Welt geliebt" in joh3[15])
@@ -168,6 +175,66 @@ def main():
     check("Suche Gott+Liebe weniger", 0 < len(hits2) < len(hits))
     hits3 = dat.search(["Bethlehem"])
     check("Suche Bethlehem", any(b == 32 for b, c, v in hits3))  # Micha
+
+    # Sequentieller Datensatz-Scan wie die Stichwortsuche in der App:
+    # Kopf lesen+verifizieren, Luther entpacken, Elberfelder
+    # ueberspringen - ohne Index, nur vorwaerts.
+    pos = dat.data_off
+    scan_ok = True
+    liebe_scan = 0
+    for b in range(66):
+        for c in range(1, dat.book_chapters[b] + 1):
+            for trans in (0, 1):
+                hdr, raw = parse_record(dat.data, pos)
+                if (hdr["book"], hdr["chap"], hdr["trans"]) != (b, c, trans):
+                    scan_ok = False
+                if trans == 0:
+                    liebe_scan += raw.decode("mac_roman").lower().count("liebe")
+                pos += 16 + hdr["comp_len"]
+    check("Sequentieller Scan aller 2378 Datensaetze, IDs+CRC ok",
+          scan_ok and pos == len(dat.data))
+    check("Scan findet Liebe-Vorkommen", liebe_scan > 100)
+
+    # Falsche IDs / beschaedigte Daten werden erkannt (App: Meldung
+    # statt falschem Text)
+    idx = dat.book_first[42]  # Johannes 1 Luther
+    doff = struct.unpack("<I", dat.data[dat.index_off + idx * 16:
+                                        dat.index_off + idx * 16 + 4])[0]
+    hdr, raw = parse_record(dat.data, doff)
+    check("Johannes-1-Datensatz-ID", (hdr["book"], hdr["chap"]) == (42, 1))
+    bad = bytearray(dat.data)
+    bad[doff + 4] = 0  # Buch-ID auf 1. Mose faelschen
+    hdr_bad, _ = parse_record(bytes(bad), doff)
+    check("Gefälschte Buch-ID faellt auf", hdr_bad["book"] != 42)
+    bad2 = bytearray(dat.data)
+    bad2[doff + 16 + 10] ^= 0xFF  # komprimierte Daten beschaedigen
+    try:
+        parse_record(bytes(bad2), doff)
+        crc_ok = False
+    except Exception:
+        crc_ok = True
+    check("Beschaedigter Datensatz faellt auf (CRC/Laenge)", crc_ok)
+    check("CRC16 Referenz", crc16(b"123456789") == 0x29B1)
+
+    # Index lueckenlos und Laengen in Grenzen (App-Validierung)
+    expect = dat.data_off
+    index_ok = True
+    for i in range(1189 * 2):
+        doff, clen, rlen = struct.unpack(
+            "<IHH", dat.data[dat.index_off + i * 8: dat.index_off + i * 8 + 8])
+        if doff != expect or not (0 < clen <= 8192) or not (0 < rlen <= 16384):
+            index_ok = False
+            break
+        expect += 16 + clen  # Datensatzkopf + komprimierte Daten
+    check("Index lueckenlos bis Dateiende",
+          index_ok and expect == len(dat.data))
+
+    # Kapitel-Bereichspruefung (kein "2. Mose 254")
+    check("Kapitelbereich 2. Mose max 40", dat.book_chapters[1] == 40)
+    check("Parser 2. Mose 254 abgelehnt",
+          parse_reference("2. Mose 254", bc) is None)
+    check("Parser 2. Mose 40 ok",
+          parse_reference("2. Mose 40", bc) == (1, 40, 1))
 
     print(f"\n{len(fails)} Fehler")
     return 1 if fails else 0
